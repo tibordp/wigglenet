@@ -284,8 +284,20 @@ func (c *iptablesManager) syncFilterRules(ctx context.Context, tables ipTables, 
 		writeLine(lines, "-F", string(netpolIngressChain))
 		writeLine(lines, ipt.MakeChainLine(netpolIngressChain))
 
+		// Within each sub-chain, every allow rule (RETURN) must come before
+		// the default-deny DROP rules, or a DROP for a pod would shadow the
+		// allows written after it. Emit them in two passes rather than relying
+		// on the order of policyRules (the nftables backend likewise appends
+		// its deny rules last).
 		for _, rule := range policyRules {
-			c.writeNetworkPolicyRules(lines, rule, isIPv6)
+			if rule.Action != "deny" {
+				c.writeNetworkPolicyRules(lines, rule, isIPv6)
+			}
+		}
+		for _, rule := range policyRules {
+			if rule.Action == "deny" {
+				c.writeNetworkPolicyRules(lines, rule, isIPv6)
+			}
 		}
 	}
 

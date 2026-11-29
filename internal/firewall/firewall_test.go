@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/tibordp/wigglenet/internal/config"
 	"github.com/tibordp/wigglenet/internal/firewall/mocks"
 	"k8s.io/klog/v2/ktesting"
@@ -194,4 +195,66 @@ COMMIT
 
 	ip4.AssertExpectations(t)
 	ip6.AssertExpectations(t)
+}
+
+// TestSyncFilterNetworkPolicyDenyAfterAllow is a regression test: default-deny
+// DROP rules must be written after all allow (RETURN) rules in each sub-chain,
+// regardless of the order the policy rules arrive in. Previously the iptables
+// backend wrote rules in input order and was only correct because the
+// networkpolicy controller happens to sort "allow" before "deny".
+func TestSyncFilterNetworkPolicyDenyAfterAllow(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	origFilterIPv4 := config.FilterIPv4
+	defer func() { config.FilterIPv4 = origFilterIPv4 }()
+	config.FilterIPv4 = false
+
+	mockIptables := new(mocks.IpTables)
+	manager := new(iptablesManager)
+
+	mockIptables.On("EnsureChain", iptables.Table("filter"), mock.Anything).Return(true, nil)
+	mockIptables.On("EnsureRule", iptables.Prepend, iptables.Table("filter"), iptables.ChainForward,
+		"-m", "comment", "--comment", "NetworkPolicy enforcement", "-j", "WIGGLENET-NETPOL",
+	).Return(true, nil)
+	mockIptables.On("RestoreAll", []byte(`*filter
+-F WIGGLENET-NETPOL
+:WIGGLENET-NETPOL - [0:0]
+-A WIGGLENET-NETPOL -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A WIGGLENET-NETPOL -j WIGGLENET-NETPOL-EGR
+-A WIGGLENET-NETPOL -j WIGGLENET-NETPOL-ING
+-A WIGGLENET-NETPOL -j RETURN
+-F WIGGLENET-NETPOL-EGR
+:WIGGLENET-NETPOL-EGR - [0:0]
+-F WIGGLENET-NETPOL-ING
+:WIGGLENET-NETPOL-ING - [0:0]
+-A WIGGLENET-NETPOL-ING -d 10.0.0.1 -s 10.0.0.2 -j RETURN
+-A WIGGLENET-NETPOL-EGR -s 10.0.0.1 -d 10.0.0.3 -j RETURN
+-A WIGGLENET-NETPOL-ING -d 10.0.0.1 -j DROP
+-A WIGGLENET-NETPOL-EGR -s 10.0.0.1 -j DROP
+COMMIT
+`), iptables.NoFlushTables, iptables.NoRestoreCounters).Return(nil)
+
+	pod := netip.MustParseAddr("10.0.0.1")
+	// Deny rules deliberately come first.
+	policyRules := []NetworkPolicyRule{
+		{Direction: "ingress", PodIPs: []netip.Addr{pod}, Action: "deny"},
+		{Direction: "egress", PodIPs: []netip.Addr{pod}, Action: "deny"},
+		{
+			Direction:  "ingress",
+			PodIPs:     []netip.Addr{pod},
+			AllowedIPs: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+			Action:     "allow",
+		},
+		{
+			Direction:  "egress",
+			PodIPs:     []netip.Addr{pod},
+			AllowedIPs: []netip.Addr{netip.MustParseAddr("10.0.0.3")},
+			Action:     "allow",
+		},
+	}
+
+	err := manager.syncFilterRules(ctx, mockIptables, nil, policyRules, false, true)
+	if err != nil {
+		t.Fatalf("syncFilterRules: %v", err)
+	}
+	mockIptables.AssertExpectations(t)
 }
