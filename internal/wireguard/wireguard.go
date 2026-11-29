@@ -62,12 +62,15 @@ type wireguardManager struct {
 type WireguardConfig struct {
 	Addresses []netip.Addr
 	Peers     []Peer
+	// MTU of the WireGuard link; 0 leaves it unchanged (kernel default 1420).
+	MTU int
 }
 
-func NewConfig(addresses []netip.Addr, peers []Peer) WireguardConfig {
+func NewConfig(addresses []netip.Addr, peers []Peer, mtu int) WireguardConfig {
 	config := WireguardConfig{
 		Addresses: addresses,
 		Peers:     peers,
+		MTU:       mtu,
 	}
 	config.canonicalize()
 	return config
@@ -346,12 +349,34 @@ func (c *wireguardManager) reconcileWireguardPeers(logger klog.Logger, peers []P
 	return nil
 }
 
+func (c *wireguardManager) reconcileMTU(logger klog.Logger, mtu int) error {
+	if mtu == 0 {
+		return nil
+	}
+
+	// Re-read the link: the cached attributes are from when it was created.
+	link, err := netlink.LinkByIndex(c.link.Attrs().Index)
+	if err != nil {
+		return err
+	}
+	if link.Attrs().MTU == mtu {
+		return nil
+	}
+
+	logger.Info("setting MTU", "device", link.Attrs().Name, "from", link.Attrs().MTU, "to", mtu)
+	return netlink.LinkSetMTU(link, mtu)
+}
+
 func (c *wireguardManager) ApplyConfiguration(ctx context.Context, config *WireguardConfig, logger klog.Logger) error {
 	if reflect.DeepEqual(config, c.lastAppliedConfig) {
 		return nil
 	}
 
 	logger.Info("applying new Wireguard configuration")
+	if err := c.reconcileMTU(logger, config.MTU); err != nil {
+		return err
+	}
+
 	if err := c.reconcileWireguardPeers(logger, config.Peers); err != nil {
 		return err
 	}

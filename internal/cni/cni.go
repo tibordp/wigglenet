@@ -16,6 +16,8 @@ import (
 
 type CNIConfig struct {
 	PodCIDRs []netip.Prefix
+	// MTU of the pod interfaces; 0 leaves it to the ptp plugin (1500).
+	MTU int
 }
 
 // NetConfList is a CNI chaining configuration
@@ -23,6 +25,7 @@ type PtpNetConf struct {
 	Name         string          `json:"name,omitempty"`
 	Type         string          `json:"type,omitempty"`
 	Capabilities map[string]bool `json:"capabilities,omitempty"`
+	MTU          int             `json:"mtu,omitempty"`
 	IPAM         IPAMConfig      `json:"ipam,omitempty"`
 	DNS          cniTypes.DNS    `json:"dns"`
 }
@@ -129,6 +132,7 @@ func writeCNIConfig(w io.Writer, data CNIConfig) error {
 		Plugins: []interface{}{
 			&PtpNetConf{
 				Type: "ptp",
+				MTU:  data.MTU,
 				IPAM: IPAMConfig{
 					Type:    "host-local",
 					DataDir: "/run/cni-ipam-state",

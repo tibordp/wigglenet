@@ -96,6 +96,10 @@ var (
 	EnableFlowtable          bool   = GetEnvOrDefaultBool("ENABLE_FLOWTABLE", false)
 	FlowtableDevices         string = GetEnvOrDefault("FLOWTABLE_DEVICES", "")
 	FlowtablePacketThreshold int    = GetEnvOrDefaultInt("FLOWTABLE_PACKET_THRESHOLD", 128)
+
+	// MTU of the WireGuard interface and pod interfaces. 0 (default) derives it
+	// from the MTU of the interfaces carrying the node's addresses.
+	MTU int = GetEnvOrDefaultInt("MTU", 0)
 )
 
 func GetEnvOrDefault(name string, fallback string) string {

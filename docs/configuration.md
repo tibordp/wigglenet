@@ -235,3 +235,13 @@ Wigglenet needs to be aware of the node's host address(es) in order to know wher
 By default, Wigglenet takes all the `ExternalIP` and `InternalIP` entries from the Node object and then uses the first one as the tunnel endpoint. Some cloud providers may not populate the fields correctly (e.g. only put IPv4 address there, even though the cluster is dual-stack). To work around this, Wigglenet can be configured to additionaly take the node addresses from the network interfaces. The `NODE_IP_INTERFACES` environment variable takes a comma-separated list of interfaces to consider as sources of node addresses. Only global unicast addresses will be considered (this includes RFC1918 and ULA addresses, but excludes link-local and multicast addresses).
 
 To force the Wireguard tunnel to use an address of a particular family as the endpoint, pass `WG_IP_FAMILY={ipv4,ipv6,dualstack}` (`dualstack` is the default).
+
+## MTU
+
+Wigglenet sets the MTU of the Wireguard interface and of pod interfaces so that encapsulated packets fit the underlying network without fragmentation. It takes the smallest MTU among the interfaces carrying the node's addresses (see [Node address selection](#node-address-selection), limited to the families allowed by `WG_IP_FAMILY`) and subtracts the Wireguard overhead: 80 bytes, or 60 bytes when the tunnel can only use IPv4 (`WG_IP_FAMILY=ipv4`, or the node has no IPv6 address). For a node address that is not assigned to a local interface (e.g. a NATed `ExternalIP`), the interface of the route towards it is used instead. With native routing for both address families there is no tunnel, and pods get the MTU of the underlying network as is.
+
+For example, a node on a network with an MTU of 1500 gets an MTU of 1420, and one on a network with an MTU of 1450 gets 1370.
+
+To set the MTU explicitly, pass `MTU` (e.g. `MTU=1380`); it is used as is for both the Wireguard interface and the pods. If the MTU cannot be determined, Wigglenet logs it and leaves the MTUs at their defaults (1420 for Wireguard, 1500 for pods).
+
+The pod MTU only applies to pods created after Wigglenet has started; existing pods keep their MTU until they are recreated.

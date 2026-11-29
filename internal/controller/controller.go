@@ -41,6 +41,12 @@ type controller struct {
 	wireguard      wireguard.Manager
 	cniwriter      cni.CNIConfigWriter
 	podCIDRUpdates chan []netip.Prefix
+
+	// linkMTU looks up the underlay MTU for the given host addresses
+	// (util.LinkMTU; replaced in tests).
+	linkMTU func([]netip.Addr) (int, error)
+	// lastMTU is the last MTU computed by podMTU, used to log only changes.
+	lastMTU int
 }
 
 func NewController(clientset kubernetes.Interface, wireguardManager wireguard.Manager, cniwriter cni.CNIConfigWriter, podCIDRUpdates chan []netip.Prefix) (*controller, error) {
@@ -76,6 +82,7 @@ func NewController(clientset kubernetes.Interface, wireguardManager wireguard.Ma
 		wireguard:      wireguardManager,
 		cniwriter:      cniwriter,
 		podCIDRUpdates: podCIDRUpdates,
+		linkMTU:        util.LinkMTU,
 	}, nil
 }
 
@@ -143,11 +150,13 @@ func (c *controller) applyWireguardConfiguration(ctx context.Context) error {
 
 	peers := make([]wireguard.Peer, 0)
 	localAddresses := make([]netip.Addr, 0)
+	mtu := 0
 
 	for _, node := range nodes {
 		if node.Name == config.CurrentNodeName {
 			podCIDRs := util.GetPodCIDRsFromAnnotation(node)
 			localAddresses = util.GetPodNetworkLocalAddresses(podCIDRs)
+			mtu = c.podMTU(ctx, node)
 		} else {
 			if peer := makePeer(ctx, node); peer != nil {
 				peers = append(peers, *peer)
@@ -159,7 +168,7 @@ func (c *controller) applyWireguardConfiguration(ctx context.Context) error {
 		metrics.PeersTotal.Set(float64(len(peers)))
 	}
 
-	wgConfig := wireguard.NewConfig(localAddresses, peers)
+	wgConfig := wireguard.NewConfig(localAddresses, peers, mtu)
 	return c.wireguard.ApplyConfiguration(ctx, &wgConfig, logger)
 }
 
@@ -182,6 +191,7 @@ func (c *controller) ensureCNI(ctx context.Context) error {
 
 	config := cni.CNIConfig{
 		PodCIDRs: podCIDRs,
+		MTU:      c.podMTU(ctx, node),
 	}
 
 	return c.cniwriter.WriteCNIConfig(ctx, config, logger)
