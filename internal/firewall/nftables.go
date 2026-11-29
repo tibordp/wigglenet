@@ -316,10 +316,21 @@ func (c *nftablesManager) syncRules(ctx context.Context) error {
 			})
 		}
 
-		// Masquerade everything else
+		// Masquerade everything else, but only for the enabled families.
+		// Like the firewall chain, this chain lives in an `inet` table and
+		// sees both families, so a bare `masquerade` with only one family
+		// enabled would also SNAT all traffic of the other family (including
+		// pod-to-pod, since its pod-CIDR skip rule is absent).
+		masqRule := "masquerade"
+		switch {
+		case config.MasqueradeIPv4 && !config.MasqueradeIPv6:
+			masqRule = "meta nfproto ipv4 masquerade"
+		case config.MasqueradeIPv6 && !config.MasqueradeIPv4:
+			masqRule = "meta nfproto ipv6 masquerade"
+		}
 		tx.Add(&knftables.Rule{
 			Chain: nftMasqueradeChain,
-			Rule:  "masquerade",
+			Rule:  masqRule,
 		})
 	}
 

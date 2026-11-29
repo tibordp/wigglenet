@@ -134,3 +134,64 @@ COMMIT
 
 	mockIptables.AssertExpectations(t)
 }
+
+// TestSyncRulesMasqueradeIPv4Only checks that the iptables backend keeps
+// masquerading per-family: with only IPv4 masquerading enabled, ip6tables must
+// not be touched at all (unlike the nftables backend, whose single `inet`
+// table needs explicit family matches; see TestNftablesMasqueradeSingleFamily).
+func TestSyncRulesMasqueradeIPv4Only(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	origFilterIPv4 := config.FilterIPv4
+	origFilterIPv6 := config.FilterIPv6
+	origMasqIPv4 := config.MasqueradeIPv4
+	origMasqIPv6 := config.MasqueradeIPv6
+	origNetpol := config.EnableNetworkPolicy
+	defer func() {
+		config.FilterIPv4 = origFilterIPv4
+		config.FilterIPv6 = origFilterIPv6
+		config.MasqueradeIPv4 = origMasqIPv4
+		config.MasqueradeIPv6 = origMasqIPv6
+		config.EnableNetworkPolicy = origNetpol
+	}()
+
+	config.FilterIPv4 = false
+	config.FilterIPv6 = false
+	config.MasqueradeIPv4 = true
+	config.MasqueradeIPv6 = false
+	config.EnableNetworkPolicy = false
+
+	ip4 := new(mocks.IpTables)
+	// No expectations: any call on the IPv6 mock fails the test.
+	ip6 := new(mocks.IpTables)
+
+	ip4.On("EnsureChain", iptables.Table("nat"), iptables.Chain("WIGGLENET-MASQ")).Return(true, nil)
+	ip4.On("EnsureRule", iptables.Append, iptables.Table("nat"), iptables.ChainPostrouting,
+		"-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "WIGGLENET-MASQ",
+		"-m", "comment",
+		"--comment", "masquerade non-LOCAL traffic",
+	).Return(true, nil)
+	ip4.On("RestoreAll", []byte(`*nat
+-F WIGGLENET-MASQ
+:WIGGLENET-MASQ - [0:0]
+-A WIGGLENET-MASQ -d 10.0.0.0/24 -j RETURN
+-A WIGGLENET-MASQ -j MASQUERADE
+COMMIT
+`), iptables.NoFlushTables, iptables.NoRestoreCounters).Return(nil)
+
+	manager := &iptablesManager{
+		ip4tables: ip4,
+		ip6tables: ip6,
+		currentPodCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.0.0.0/24"),
+			netip.MustParsePrefix("2001:db8::/64"),
+		},
+	}
+
+	if err := manager.syncRules(ctx); err != nil {
+		t.Fatalf("syncRules: %v", err)
+	}
+
+	ip4.AssertExpectations(t)
+	ip6.AssertExpectations(t)
+}

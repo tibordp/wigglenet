@@ -3,6 +3,7 @@ package firewall
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,6 +81,8 @@ func TestNftablesSyncFilterRules(t *testing.T) {
 	assert.Equal(t, []string{"2001:db8::/64"}, v6Set.Elements[0].Key)
 }
 
+// TestNftablesSyncMasqueradeRules checks the rendered masquerade chain for
+// every combination of per-family masquerading.
 func TestNftablesSyncMasqueradeRules(t *testing.T) {
 	origFilterIPv4 := config.FilterIPv4
 	origFilterIPv6 := config.FilterIPv6
@@ -94,37 +97,172 @@ func TestNftablesSyncMasqueradeRules(t *testing.T) {
 		config.EnableNetworkPolicy = origNetpol
 	}()
 
-	config.FilterIPv4 = false
-	config.FilterIPv6 = false
-	config.MasqueradeIPv4 = false
-	config.MasqueradeIPv6 = true
-	config.EnableNetworkPolicy = false
-
-	fake := knftables.NewFake(knftables.InetFamily, nftTable)
-	manager := newTestNftablesManager(fake)
-	manager.currentPodCIDRs = []netip.Prefix{
-		netip.MustParsePrefix("2001:db8::/64"),
+	tests := []struct {
+		name     string
+		masqIPv4 bool
+		masqIPv6 bool
+		want     []string // nil means no masquerade chain at all
+	}{
+		{
+			name:     "both families",
+			masqIPv4: true,
+			masqIPv6: true,
+			want: []string{
+				"fib daddr type local accept",
+				"ip daddr @pod-cidrs-v4 accept",
+				"ip6 daddr @pod-cidrs-v6 accept",
+				"masquerade",
+			},
+		},
+		{
+			name:     "IPv4 only",
+			masqIPv4: true,
+			masqIPv6: false,
+			want: []string{
+				"fib daddr type local accept",
+				"ip daddr @pod-cidrs-v4 accept",
+				"meta nfproto ipv4 masquerade",
+			},
+		},
+		{
+			name:     "IPv6 only",
+			masqIPv4: false,
+			masqIPv6: true,
+			want: []string{
+				"fib daddr type local accept",
+				"ip6 daddr @pod-cidrs-v6 accept",
+				"meta nfproto ipv6 masquerade",
+			},
+		},
+		{
+			name:     "neither family",
+			masqIPv4: false,
+			masqIPv6: false,
+			want:     nil,
+		},
 	}
 
-	err := manager.syncRules(context.Background())
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config.FilterIPv4 = false
+			config.FilterIPv6 = false
+			config.MasqueradeIPv4 = tt.masqIPv4
+			config.MasqueradeIPv6 = tt.masqIPv6
+			config.EnableNetworkPolicy = false
 
-	// Verify postrouting chain
-	postChain := fake.Table.Chains[nftPostroutingChain]
-	require.NotNil(t, postChain)
-	assert.Equal(t, knftables.PostroutingHook, *postChain.Hook)
-	assert.Equal(t, knftables.NATType, *postChain.Type)
+			fake := knftables.NewFake(knftables.InetFamily, nftTable)
+			manager := newTestNftablesManager(fake)
+			manager.currentPodCIDRs = []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.0/24"),
+				netip.MustParsePrefix("2001:db8::/64"),
+			}
 
-	// Verify masquerade chain
-	masqChain := fake.Table.Chains[nftMasqueradeChain]
-	require.NotNil(t, masqChain)
+			require.NoError(t, manager.syncRules(context.Background()))
 
-	rules := masqChain.Rules
-	require.GreaterOrEqual(t, len(rules), 3)
+			if tt.want == nil {
+				assert.Nil(t, fake.Table.Chains[nftMasqueradeChain])
+				assert.Nil(t, fake.Table.Chains[nftPostroutingChain])
+				return
+			}
 
-	assert.Equal(t, "fib daddr type local accept", rules[0].Rule)
-	assert.Contains(t, rules[1].Rule, "ip6 daddr @pod-cidrs-v6 accept")
-	assert.Equal(t, "masquerade", rules[2].Rule)
+			postChain := fake.Table.Chains[nftPostroutingChain]
+			require.NotNil(t, postChain)
+			assert.Equal(t, knftables.PostroutingHook, *postChain.Hook)
+			assert.Equal(t, knftables.NATType, *postChain.Type)
+			require.Len(t, postChain.Rules, 1)
+			assert.Equal(t, "jump "+nftMasqueradeChain, postChain.Rules[0].Rule)
+
+			masqChain := fake.Table.Chains[nftMasqueradeChain]
+			require.NotNil(t, masqChain)
+			var got []string
+			for _, r := range masqChain.Rules {
+				got = append(got, r.Rule)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// masqueradesFamily reports whether an nftables rule from the (inet-family)
+// masquerade chain can masquerade packets of the given family ("ipv4" or
+// "ipv6"). A masquerade rule without an explicit family match applies to both.
+func masqueradesFamily(rule, family string) bool {
+	if !strings.Contains(rule, "masquerade") {
+		return false
+	}
+	other := "ipv6"
+	if family == "ipv6" {
+		other = "ipv4"
+	}
+	return !strings.Contains(rule, "meta nfproto "+other)
+}
+
+// TestNftablesMasqueradeSingleFamily is a regression test: the masquerade
+// chain lives in an `inet` table and sees both families, so with only one
+// family's masquerading enabled, no rule may masquerade the other family.
+// Previously the chain ended in a bare `masquerade`, which with
+// MASQUERADE_IPV4=true/MASQUERADE_IPV6=false SNATed every forwarded IPv6
+// packet (including pod-to-pod), breaking IPv6 ingress NetworkPolicies and
+// hiding real client addresses from pods.
+func TestNftablesMasqueradeSingleFamily(t *testing.T) {
+	origFilterIPv4 := config.FilterIPv4
+	origFilterIPv6 := config.FilterIPv6
+	origMasqIPv4 := config.MasqueradeIPv4
+	origMasqIPv6 := config.MasqueradeIPv6
+	origNetpol := config.EnableNetworkPolicy
+	defer func() {
+		config.FilterIPv4 = origFilterIPv4
+		config.FilterIPv6 = origFilterIPv6
+		config.MasqueradeIPv4 = origMasqIPv4
+		config.MasqueradeIPv6 = origMasqIPv6
+		config.EnableNetworkPolicy = origNetpol
+	}()
+
+	tests := []struct {
+		name      string
+		masqIPv4  bool
+		masqIPv6  bool
+		enabled   string
+		forbidden string
+	}{
+		{name: "IPv4 only", masqIPv4: true, masqIPv6: false, enabled: "ipv4", forbidden: "ipv6"},
+		{name: "IPv6 only", masqIPv4: false, masqIPv6: true, enabled: "ipv6", forbidden: "ipv4"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Mirror the reported setup: dual-stack with NetworkPolicy on.
+			config.FilterIPv4 = false
+			config.FilterIPv6 = false
+			config.MasqueradeIPv4 = tt.masqIPv4
+			config.MasqueradeIPv6 = tt.masqIPv6
+			config.EnableNetworkPolicy = true
+
+			fake := knftables.NewFake(knftables.InetFamily, nftTable)
+			manager := newTestNftablesManager(fake)
+			manager.currentPodCIDRs = []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.0/24"),
+				netip.MustParsePrefix("2a01:4f8:1c18:4a76:1::/80"),
+			}
+
+			require.NoError(t, manager.syncRules(context.Background()))
+
+			// Check every chain in the table, not just the masquerade chain,
+			// so a masquerade rule added elsewhere is caught too.
+			masqueradesEnabled := false
+			for name, chain := range fake.Table.Chains {
+				for _, r := range chain.Rules {
+					assert.Falsef(t, masqueradesFamily(r.Rule, tt.forbidden),
+						"chain %q rule %q masquerades %s, but only %s masquerading is enabled",
+						name, r.Rule, tt.forbidden, tt.enabled)
+					if masqueradesFamily(r.Rule, tt.enabled) {
+						masqueradesEnabled = true
+					}
+				}
+			}
+			assert.Truef(t, masqueradesEnabled, "expected a rule masquerading %s", tt.enabled)
+		})
+	}
 }
 
 func TestNftablesSyncNetworkPolicy(t *testing.T) {
