@@ -1,4 +1,4 @@
-FROM golang:1.26.8 AS ip-tables-wrapper
+FROM golang:1.26.11 AS ip-tables-wrapper
 
 WORKDIR /tmp/
 # Tag v3
@@ -9,7 +9,7 @@ RUN git init -q iptables-wrappers && cd iptables-wrappers && \
     make build
 
 
-FROM golang:1.26.8 AS builder
+FROM golang:1.26.11 AS builder
 
 WORKDIR $GOPATH/src/github.com/tibordp/wigglenet
 
