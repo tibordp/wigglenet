@@ -126,6 +126,13 @@ spec:
         - name: NATIVE_ROUTING_IPV4
           value: "1"
 
+          # Route replies to pods' connections that arrived outside the
+          # tunnel (e.g. to other nodes' host addresses) back outside it. Has
+          # no effect for masqueraded families; for the others, the underlying
+          # network must route each node's pod CIDR to it (see docs)
+        - name: SYMMETRIC_ROUTING
+          value: "1"
+
           # Enable NetworkPolicy support (requires RBAC permissions for
           # pods, namespaces, and networkpolicies)
         - name: ENABLE_NETWORK_POLICY

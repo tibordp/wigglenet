@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 )
 
 // Version is the build version reported via the wigglenet_build_info metric.
@@ -46,6 +47,14 @@ func New(ctx context.Context) (Wigglenet, error) {
 
 	var ctrl controller.Controller
 	var publicKey []byte
+
+	if config.FirewallOnly || config.NativeRouting {
+		// No Wireguard manager runs to reconcile symmetric routing, so remove
+		// what an earlier configuration may have left behind
+		if err := wireguard.RemoveSymmetricRouting(klog.FromContext(ctx)); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to remove symmetric routing rules")
+		}
+	}
 
 	if config.FirewallOnly {
 		ctrl, err = controller.NewController(clientset, nil, nil, podCIDRUpdates)

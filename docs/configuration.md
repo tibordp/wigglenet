@@ -181,6 +181,30 @@ Wigglenet can run in a firewall-only mode by passing `FIREWALL_ONLY=1` environme
 
 Native routing is configured (`NATIVE_ROUTING_IPV4=1` / `NATIVE_ROUTING_IPV6=1`). Run in this mode, native routing will only be used for the selected address family instead of the Wireguard overlay. This assumes that there is something outside of the cluster that knows how to route packets for pods to the appropriate node, as generally the pod-to-pod traffic will be forwarded along the default route on each node.
 
+## Symmetric routing
+
+Traffic between a pod and another node's host follows a simple rule: a node talking to a pod goes through the Wireguard tunnel, and a pod talking to a node goes through the default route, like traffic to any other host. Replies take the same path as the request.
+
+Without symmetric routing, the second case is asymmetric when the pod's address is not masqueraded, e.g. a public IPv6 pod address. The pod's connection to another node's host address (the `kubernetes` Service, a kubelet, node-exporter, a NodePort, ...) leaves through the default route, but the reply is addressed to the pod, so the route to the pod's CIDR pulls it into the tunnel. Stateful firewalls in the underlying network, such as cloud provider firewalls, then see only one direction of the connection and drop it.
+
+With `SYMMETRIC_ROUTING=1` (the default), Wigglenet routes the replies to those connections by the main table, so they leave the way the connection came in:
+
+- The routes to peer pod CIDRs move from the main table to a table of their own (`ROUTING_TABLE`, default `24601`; not `0`, `253`, `254` or `255`), consulted by a policy routing rule ahead of the main table. All other traffic, including the host's own connections to pods, is routed as before.
+- A new connection gets a connection mark (`REPLY_MARK`, default `0x1000000`) when the route back to its source goes through the tunnel but it arrived on another interface: exactly the connections whose replies would otherwise take a different path. Their replies carry it as a packet mark, and a policy routing rule with a higher priority (`RULE_PRIORITY`, default `31900`, and the next priority for the table rule; both must come before the main table's rule at `32766`) looks them up in the main table, which has no routes to peer pods. This covers replies from the node itself and replies it forwards, e.g. from a NodePort's backend on a third node.
+- Nothing else is marked: not local pods, not external clients, not Wireguard's own traffic. For masqueraded address families no connection matches, since a pod's connections to other nodes arrive from its node's address, so routing doesn't change at all.
+- The rules are tagged with their own protocol number, so changing the table, mark or priority cleans up the old ones.
+
+Requirements and notes:
+
+- **For address families that are not masqueraded, the underlying network must route each node's pod CIDR to that node**, since replies to pods on other nodes now go through it. That is the case wherever pods can reach the internet with their own addresses (e.g. a provider-assigned prefix per node). Where it isn't, symmetric routing breaks pods' connections to other nodes' host addresses, including the `kubernetes` Service: set `SYMMETRIC_ROUTING=0` there.
+- It only applies to address families the cluster has pod CIDRs in and routes through the Wireguard tunnel (including on nodes without pods of that family, such as a control plane node); Wigglenet doesn't touch IPv6 policy routing or ip6tables in an IPv4-only cluster, and vice versa. It doesn't apply at all in firewall-only mode or with native routing for both families.
+- Switching it off, or to firewall-only mode or native routing for both families, removes the rules, routing table entries and firewall chains it installed. So does changing `ROUTING_TABLE` for the old table.
+- With a flowtable (`ENABLE_FLOWTABLE=1`), connections marked for symmetric routing are not offloaded, since offloaded packets skip the rule that marks their replies.
+- Choose a `REPLY_MARK` that doesn't overlap with marks used by other components on the node. kube-proxy uses `0x4000` and `0x8000`, and Tailscale uses bits within `0xff0000`.
+- Firewalls in the underlying network see pods' connections to other nodes' host services with the pods' own addresses, so they need to allow the nodes' pod CIDRs, not just their host addresses.
+- It doesn't change what NetworkPolicy allows, only the route replies take.
+- The iptables backend needs the `rpfilter` match (`xt_rpfilter`, `ip6t_rpfilter`); the nftables backend uses the `fib` expression.
+
 ## Readiness
 
 Wigglenet creates the file `/run/wigglenet-ready` (configurable via `READY_FILE`, empty to disable) after the firewall rules are synced successfully, and removes it after 3 consecutive failed syncs. The bundled manifests use it as an exec readiness probe, so a node whose firewall rules can't be applied shows up as not ready and stops a DaemonSet rollout.

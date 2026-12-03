@@ -838,6 +838,7 @@ func TestNftablesFlowtableEnabled(t *testing.T) {
 	origDevices := config.FlowtableDevices
 	origThreshold := config.FlowtablePacketThreshold
 	origBackend := config.FirewallBackendMode
+	origSymmetric, origMark := config.SymmetricRouting, config.ReplyMark
 	defer func() {
 		config.FilterIPv4 = origFilterIPv4
 		config.FilterIPv6 = origFilterIPv6
@@ -848,6 +849,7 @@ func TestNftablesFlowtableEnabled(t *testing.T) {
 		config.FlowtableDevices = origDevices
 		config.FlowtablePacketThreshold = origThreshold
 		config.FirewallBackendMode = origBackend
+		config.SymmetricRouting, config.ReplyMark = origSymmetric, origMark
 	}()
 
 	config.FilterIPv4 = true
@@ -859,6 +861,7 @@ func TestNftablesFlowtableEnabled(t *testing.T) {
 	config.FlowtableDevices = "eth0,wigglenet"
 	config.FlowtablePacketThreshold = 64
 	config.FirewallBackendMode = config.BackendNftables
+	config.SymmetricRouting = false
 
 	fake := knftables.NewFake(knftables.InetFamily, nftTable)
 	manager := newTestNftablesManager(fake)
@@ -882,6 +885,13 @@ func TestNftablesFlowtableEnabled(t *testing.T) {
 
 	assert.Equal(t, "ct state established ct packets > 64 flow offload @fastpath", fwdChain.Rules[0].Rule)
 	assert.Equal(t, "jump firewall", fwdChain.Rules[1].Rule)
+
+	// With symmetric routing, connections marked for it are not offloaded:
+	// offloaded replies would skip the chain that marks them
+	config.SymmetricRouting, config.ReplyMark = true, 0x1000000
+	require.NoError(t, manager.syncRules(context.Background()))
+	fwdChain = fake.Table.Chains[nftForwardChain]
+	assert.Equal(t, "ct state established ct packets > 64 ct mark and 0x1000000 != 0x1000000 flow offload @fastpath", fwdChain.Rules[0].Rule)
 }
 
 func TestNftablesFlowtableDisabled(t *testing.T) {
@@ -941,7 +951,9 @@ func TestNftablesFlowtableOnlyMode(t *testing.T) {
 	origDevices := config.FlowtableDevices
 	origThreshold := config.FlowtablePacketThreshold
 	origBackend := config.FirewallBackendMode
+	origSymmetric := config.SymmetricRouting
 	defer func() {
+		config.SymmetricRouting = origSymmetric
 		config.FilterIPv4 = origFilterIPv4
 		config.FilterIPv6 = origFilterIPv6
 		config.MasqueradeIPv4 = origMasqIPv4
@@ -962,6 +974,8 @@ func TestNftablesFlowtableOnlyMode(t *testing.T) {
 	config.FlowtableDevices = "eth0"
 	config.FlowtablePacketThreshold = 20
 	config.FirewallBackendMode = config.BackendNftables
+	// Covered by TestNftablesFlowtableEnabled
+	config.SymmetricRouting = false
 
 	fake := knftables.NewFake(knftables.InetFamily, nftTable)
 	manager := newTestNftablesManager(fake)
@@ -1041,4 +1055,84 @@ func searchString(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestNftablesReplyMarkChains(t *testing.T) {
+	origSymmetric, origFirewallOnly := config.SymmetricRouting, config.FirewallOnly
+	origNativeV4, origNativeV6 := config.NativeRoutingIPv4, config.NativeRoutingIPv6
+	origMark := config.ReplyMark
+	defer func() {
+		config.SymmetricRouting, config.FirewallOnly = origSymmetric, origFirewallOnly
+		config.NativeRoutingIPv4, config.NativeRoutingIPv6 = origNativeV4, origNativeV6
+		config.NativeRouting = origNativeV4 && origNativeV6
+		config.ReplyMark = origMark
+	}()
+	setNative := func(v4, v6 bool) {
+		config.NativeRoutingIPv4, config.NativeRoutingIPv6 = v4, v6
+		config.NativeRouting = v4 && v6
+	}
+
+	config.SymmetricRouting, config.FirewallOnly = true, false
+	setNative(false, false)
+	config.ReplyMark = 0x1000000
+
+	fake := knftables.NewFake(knftables.InetFamily, nftTable)
+	manager := newTestNftablesManager(fake)
+	require.NoError(t, manager.syncRules(context.Background()))
+
+	pre := fake.Table.Chains[nftReplyMarkPreChain]
+	require.NotNil(t, pre)
+	// Prerouting, so that forwarded replies (e.g. from a NodePort's backend
+	// on another node) are marked before they are routed
+	assert.Equal(t, knftables.FilterType, *pre.Type)
+	assert.Equal(t, knftables.PreroutingHook, *pre.Hook)
+	require.Len(t, pre.Rules, 2)
+	// Only connections whose source is routed through the tunnel but that
+	// arrived outside it
+	wgLink := `"` + config.WGLinkName + `"`
+	assert.Equal(t, "ct state new iifname != "+wgLink+" fib saddr oifname "+wgLink+
+		" ct mark set ct mark or 0x1000000", pre.Rules[0].Rule)
+	assert.Equal(t, "ct direction reply ct mark and 0x1000000 == 0x1000000 meta mark set meta mark or 0x1000000", pre.Rules[1].Rule)
+
+	out := fake.Table.Chains[nftReplyMarkOutChain]
+	require.NotNil(t, out)
+	// Only a route chain makes the kernel re-route after the mark is set
+	assert.Equal(t, knftables.RouteType, *out.Type)
+	assert.Equal(t, knftables.OutputHook, *out.Hook)
+	require.Len(t, out.Rules, 1)
+	assert.Equal(t, "ct direction reply ct mark and 0x1000000 == 0x1000000 meta mark set meta mark or 0x1000000", out.Rules[0].Rule)
+
+	// Resyncing is idempotent
+	require.NoError(t, manager.syncRules(context.Background()))
+	assert.Len(t, fake.Table.Chains[nftReplyMarkPreChain].Rules, 2)
+	assert.Len(t, fake.Table.Chains[nftReplyMarkOutChain].Rules, 1)
+
+	// One natively routed family still has the tunnel for the other
+	setNative(true, false)
+	require.NoError(t, manager.syncRules(context.Background()))
+	assert.NotNil(t, fake.Table.Chains[nftReplyMarkPreChain])
+
+	// Switching it off removes the chains; so does not using the tunnel at all
+	for _, tc := range []struct {
+		name                    string
+		symmetric, firewallOnly bool
+		nativeV4, nativeV6      bool
+	}{
+		{"disabled", false, false, false, false},
+		{"firewall only", true, true, false, false},
+		{"native routing for both families", true, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config.SymmetricRouting, config.FirewallOnly = true, false
+			setNative(false, false)
+			require.NoError(t, manager.syncRules(context.Background()))
+			require.NotNil(t, fake.Table.Chains[nftReplyMarkPreChain])
+
+			config.SymmetricRouting, config.FirewallOnly = tc.symmetric, tc.firewallOnly
+			setNative(tc.nativeV4, tc.nativeV6)
+			require.NoError(t, manager.syncRules(context.Background()))
+			assert.Nil(t, fake.Table.Chains[nftReplyMarkPreChain])
+			assert.Nil(t, fake.Table.Chains[nftReplyMarkOutChain])
+		})
+	}
 }

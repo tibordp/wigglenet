@@ -3,6 +3,7 @@ package firewall
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tibordp/wigglenet/internal/config"
 	"github.com/tibordp/wigglenet/internal/metrics"
+	"github.com/tibordp/wigglenet/internal/util"
 
 	ipt "k8s.io/kubernetes/pkg/util/iptables"
 
@@ -23,6 +25,8 @@ const (
 	netpolEgressChain  = ipt.Chain("WIGGLENET-NETPOL-EGR")
 	netpolIngressChain = ipt.Chain("WIGGLENET-NETPOL-ING")
 	natChain           = ipt.Chain("WIGGLENET-MASQ")
+	replyMarkPreChain  = ipt.Chain("WIGGLENET-REPLY-PRE")
+	replyMarkOutChain  = ipt.Chain("WIGGLENET-REPLY-OUT")
 
 	// Sync iptables every minute
 	syncInterval = 1 * time.Minute
@@ -32,6 +36,8 @@ type ipTables interface {
 	EnsureChain(table ipt.Table, chain ipt.Chain) (bool, error)
 	EnsureRule(position ipt.RulePosition, table ipt.Table, chain ipt.Chain, args ...string) (bool, error)
 	RestoreAll(data []byte, flush ipt.FlushFlag, counters ipt.RestoreCountersFlag) error
+	ChainExists(table ipt.Table, chain ipt.Chain) (bool, error)
+	DeleteRule(table ipt.Table, chain ipt.Chain, args ...string) error
 }
 
 type iptablesManager struct {
@@ -170,7 +176,130 @@ func (c *iptablesManager) syncRules(ctx context.Context) error {
 		}
 	}
 
+	// Symmetric routing, for each family the cluster has pod CIDRs in. Other
+	// families are not touched at all, so that an IPv4-only cluster works on
+	// nodes where ip6tables is unusable (e.g. IPv6 disabled in the kernel).
+	for _, family := range []struct {
+		tables ipTables
+		cidrs  []netip.Prefix
+		ipv6   bool
+	}{
+		{c.ip4tables, ip4cidrs, false},
+		{c.ip6tables, ip6cidrs, true},
+	} {
+		if len(family.cidrs) == 0 {
+			continue
+		}
+		var err error
+		if config.SymmetricRoutingActive() && config.UsesTunnel(family.ipv6) {
+			err = syncReplyMarkRules(family.tables, family.cidrs)
+		} else {
+			err = removeReplyMarkRules(family.tables)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+// replyMarkJumps are the rules that send packets to the reply mark chains.
+var replyMarkJumps = []struct {
+	chain  ipt.Chain
+	parent ipt.Chain
+}{
+	{replyMarkPreChain, ipt.ChainPrerouting},
+	{replyMarkOutChain, ipt.ChainOutput},
+}
+
+func replyMarkJumpArgs(chain ipt.Chain) []string {
+	return []string{"-m", "comment", "--comment", "wigglenet symmetric routing", "-j", string(chain)}
+}
+
+// syncReplyMarkRules marks connections that would otherwise be routed
+// asymmetrically, and marks their replies so that the policy routing rules
+// installed by the wireguard package route them by the main table: they leave
+// the way the connection came in instead of being pulled into the tunnel by
+// the routes to peer pod CIDRs. See buildReplyMarkChains in the nftables
+// backend for details.
+//
+// A connection is marked when it comes from a pod CIDR and fails the reverse
+// path check: the route back to its source goes through the tunnel (pods on
+// other nodes) but it arrived on another interface. Local pods pass the check
+// (the route back goes through their veth), masqueraded pods never have
+// a pod source, and nothing else is marked.
+//
+// Replies forwarded by this node are marked in mangle PREROUTING, before they
+// are routed. Local replies are marked in mangle OUTPUT, which makes the
+// kernel look up the route again after the mark is set.
+func syncReplyMarkRules(tables ipTables, podCIDRs []netip.Prefix) error {
+	for _, jump := range replyMarkJumps {
+		if _, err := tables.EnsureChain(ipt.TableMangle, jump.chain); err != nil {
+			return err
+		}
+		if _, err := tables.EnsureRule(ipt.Append, ipt.TableMangle, jump.parent,
+			replyMarkJumpArgs(jump.chain)...); err != nil {
+			return err
+		}
+	}
+
+	mark := fmt.Sprintf("0x%x", config.ReplyMark)
+	// Only the reply direction: e.g. for a NodePort whose backend is on
+	// another node, requests must still go through the tunnel
+	replyDirection := []string{"-m", "conntrack", "--ctdir", "REPLY",
+		"-m", "connmark", "--mark", mark + "/" + mark, "-j", "MARK", "--or-mark", mark}
+
+	lines := bytes.NewBuffer(nil)
+	writeLine(lines, "*mangle")
+	writeLine(lines, "-F", string(replyMarkPreChain))
+	writeLine(lines, ipt.MakeChainLine(replyMarkPreChain))
+	writeLine(lines, "-F", string(replyMarkOutChain))
+	writeLine(lines, ipt.MakeChainLine(replyMarkOutChain))
+	for _, cidr := range util.SummarizeCIDRs(podCIDRs) {
+		writeRule(lines, ipt.Append, replyMarkPreChain, "!", "-i", config.WGLinkName,
+			"-s", cidr.String(), "-m", "conntrack", "--ctstate", "NEW",
+			"-m", "rpfilter", "--invert", "-j", "CONNMARK", "--or-mark", mark)
+	}
+	writeRule(lines, ipt.Append, replyMarkPreChain, replyDirection...)
+	writeRule(lines, ipt.Append, replyMarkOutChain, replyDirection...)
+	writeLine(lines, "COMMIT")
+
+	return tables.RestoreAll(lines.Bytes(), ipt.NoFlushTables, ipt.NoRestoreCounters)
+}
+
+// removeReplyMarkRules removes the chains installed by syncReplyMarkRules, so
+// that switching symmetric routing off stops marking packets (the mark may
+// collide with another component's, which is a reason to switch it off).
+func removeReplyMarkRules(tables ipTables) error {
+	anyExists := false
+	for _, jump := range replyMarkJumps {
+		// ChainExists returns an error when the chain doesn't exist
+		if exists, _ := tables.ChainExists(ipt.TableMangle, jump.chain); !exists {
+			continue
+		}
+		anyExists = true
+		// Only when the chain exists: checking for a jump to a missing chain
+		// is an error, not a missing rule
+		if err := tables.DeleteRule(ipt.TableMangle, jump.parent, replyMarkJumpArgs(jump.chain)...); err != nil {
+			return err
+		}
+	}
+	if !anyExists {
+		return nil
+	}
+
+	// Declaring a chain creates or flushes it, so that it can be deleted
+	// whether or not it existed
+	lines := bytes.NewBuffer(nil)
+	writeLine(lines, "*mangle")
+	writeLine(lines, ipt.MakeChainLine(replyMarkPreChain))
+	writeLine(lines, ipt.MakeChainLine(replyMarkOutChain))
+	writeLine(lines, "-X", string(replyMarkPreChain))
+	writeLine(lines, "-X", string(replyMarkOutChain))
+	writeLine(lines, "COMMIT")
+
+	return tables.RestoreAll(lines.Bytes(), ipt.NoFlushTables, ipt.NoRestoreCounters)
 }
 
 func (c *iptablesManager) syncMasqueradeRules(ctx context.Context, tables ipTables, nonMasqCidrs []netip.Prefix) error {

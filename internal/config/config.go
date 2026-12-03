@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 )
@@ -63,6 +64,33 @@ var (
 
 	NativeRouting = NativeRoutingIPv4 && NativeRoutingIPv6 // Completely disable Wireguard functionality if both are set
 
+	// Symmetric routing: replies to connections that reached this node outside
+	// the Wireguard tunnel (e.g. a pod on another node connecting to this node's
+	// host address) leave outside the tunnel too, instead of being pulled into
+	// it by the routes to peer pod CIDRs. Without it, stateful firewalls in the
+	// underlying network see only one direction of such connections.
+	//
+	// It only affects connections whose source is routed through the tunnel,
+	// which never happens for masqueraded address families. For families that
+	// are not masqueraded, it requires the underlying network to route each
+	// node's pod CIDR to it.
+	SymmetricRouting bool = GetEnvOrDefaultBool("SYMMETRIC_ROUTING", true)
+
+	// Routing table that holds the routes to peer pod CIDRs when symmetric
+	// routing is enabled (they live in the main table otherwise). Must not be
+	// one of the kernel's reserved tables (see Validate).
+	RoutingTable int = GetEnvOrDefaultInt("ROUTING_TABLE", 24601)
+
+	// Firewall mark bits used to tag connections that arrived outside the tunnel,
+	// and their replies. Must not overlap with marks used by other components
+	// (kube-proxy uses 0x4000 and 0x8000, Tailscale 0xff0000).
+	ReplyMark uint32 = GetEnvOrDefaultUint32("REPLY_MARK", 0x1000000)
+
+	// Priority of the first of the two policy routing rules used for symmetric
+	// routing; the second one uses the next priority. Must be lower than the
+	// main table's rule (32766).
+	RulePriority int = GetEnvOrDefaultInt("RULE_PRIORITY", 31900)
+
 	// Where to take the node's pod CIDRs from per address family
 	PodCIDRSourceIPv4 PodCIDRSource = PodCIDRSource(GetEnvOrDefault("POD_CIDR_SOURCE_IPV4", string(SourceSpec)))
 	PodCIDRSourceIPv6 PodCIDRSource = PodCIDRSource(GetEnvOrDefault("POD_CIDR_SOURCE_IPV6", string(SourceSpec)))
@@ -116,6 +144,62 @@ func GetEnvOrDefaultInt(name string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// GetEnvOrDefaultUint32 parses a non-zero 32-bit value, accepting a base
+// prefix (e.g. "0x1000000").
+func GetEnvOrDefaultUint32(name string, fallback uint32) uint32 {
+	if val, ok := os.LookupEnv(name); ok {
+		if parsed, err := strconv.ParseUint(val, 0, 32); err == nil && parsed != 0 {
+			return uint32(parsed)
+		}
+	}
+	return fallback
+}
+
+// SymmetricRoutingActive reports whether symmetric routing applies: it is
+// enabled and the Wireguard tunnel is in use for at least one address family.
+func SymmetricRoutingActive() bool {
+	return SymmetricRouting && !FirewallOnly && !NativeRouting
+}
+
+// UsesTunnel reports whether pod traffic of the given address family goes
+// through the Wireguard tunnel.
+func UsesTunnel(ipv6 bool) bool {
+	if FirewallOnly {
+		return false
+	}
+	if ipv6 {
+		return !NativeRoutingIPv6
+	}
+	return !NativeRoutingIPv4
+}
+
+// Kernel routing tables that ROUTING_TABLE must not name: unspecified (which
+// matches every table when listing routes), default, main and local.
+const (
+	rtTableUnspec  = 0
+	rtTableDefault = 253
+	rtTableMain    = 254
+	rtTableLocal   = 255
+
+	// Priority of the kernel's rule for the main table
+	mainRulePriority = 32766
+)
+
+// Validate checks the settings that would otherwise silently break routing.
+func Validate() error {
+	switch {
+	case RoutingTable <= rtTableUnspec || int64(RoutingTable) > 0xffffffff:
+		return fmt.Errorf("ROUTING_TABLE must be between 1 and 4294967295, got %d", RoutingTable)
+	case RoutingTable == rtTableDefault || RoutingTable == rtTableMain || RoutingTable == rtTableLocal:
+		return fmt.Errorf("ROUTING_TABLE must not be a reserved table (253, 254, 255), got %d", RoutingTable)
+	}
+	// Both rules (RULE_PRIORITY and the next one) must come before the main table's
+	if RulePriority < 1 || RulePriority+1 >= mainRulePriority {
+		return fmt.Errorf("RULE_PRIORITY must be between 1 and %d, got %d", mainRulePriority-2, RulePriority)
+	}
+	return nil
 }
 
 func GetEnvOrDefaultBool(name string, fallback bool) bool {

@@ -27,6 +27,8 @@ const (
 	nftNetpolEgressChain  = "netpol-egress"
 	nftNetpolIngressChain = "netpol-ingress"
 	nftMasqueradeChain    = "masq"
+	nftReplyMarkPreChain  = "reply-mark-pre"
+	nftReplyMarkOutChain  = "reply-mark-out"
 
 	// Flowtable name
 	nftFlowtable = "fastpath"
@@ -205,9 +207,16 @@ func (c *nftablesManager) syncRules(ctx context.Context) error {
 		tx.Flush(&knftables.Chain{Name: nftForwardChain})
 
 		if enableFlowtable {
+			// Connections marked for symmetric routing stay in the slow
+			// path: offloaded packets skip the prerouting chain that routes
+			// their replies by the main table.
+			unmarked := ""
+			if config.SymmetricRoutingActive() {
+				unmarked = fmt.Sprintf("ct mark and %[1]s != %[1]s ", replyMarkHex())
+			}
 			tx.Add(&knftables.Rule{
 				Chain:   nftForwardChain,
-				Rule:    fmt.Sprintf("ct state established ct packets > %d flow offload @%s", config.FlowtablePacketThreshold, nftFlowtable),
+				Rule:    fmt.Sprintf("ct state established ct packets > %d %sflow offload @%s", config.FlowtablePacketThreshold, unmarked, nftFlowtable),
 				Comment: knftables.PtrTo("offload established flows to fastpath"),
 			})
 		}
@@ -339,7 +348,87 @@ func (c *nftablesManager) syncRules(ctx context.Context) error {
 		c.buildNetpolRules(tx)
 	}
 
+	buildReplyMarkChains(tx, config.SymmetricRoutingActive())
+
 	return c.nft.Run(ctx, tx)
+}
+
+// replyMarkHex formats config.ReplyMark for use in rules.
+func replyMarkHex() string {
+	return fmt.Sprintf("0x%x", config.ReplyMark)
+}
+
+// buildReplyMarkChains marks connections that would otherwise be routed
+// asymmetrically, and routes their replies by the main table (see the policy
+// routing rules installed by the wireguard package), so that they leave the
+// way the connection came in instead of being pulled into the tunnel by the
+// routes to peer pod CIDRs. Typical case: a pod on another node connecting to
+// this node's host address (e.g. the kubernetes Service, a kubelet or
+// node-exporter), or to a NodePort, with its own, non-masqueraded address.
+//
+// A connection is marked when the route back to its source goes through the
+// tunnel but it arrived on another interface: exactly the connections whose
+// replies would take a different path than their requests. Nothing else is
+// marked (local pods, masqueraded pods, external clients, Wireguard's own
+// traffic), so their packets are not routed again.
+//
+// When disabled, the chains are removed.
+func buildReplyMarkChains(tx *knftables.Transaction, enabled bool) {
+	pre := &knftables.Chain{
+		Name:     nftReplyMarkPreChain,
+		Type:     knftables.PtrTo(knftables.FilterType),
+		Hook:     knftables.PtrTo(knftables.PreroutingHook),
+		Priority: knftables.PtrTo(knftables.ManglePriority),
+		Comment:  knftables.PtrTo("mark connections whose replies would be pulled into the tunnel"),
+	}
+	// A "route" chain makes the kernel look up the route again after the
+	// mark is set, which a "filter" chain in the output hook would not.
+	out := &knftables.Chain{
+		Name:     nftReplyMarkOutChain,
+		Type:     knftables.PtrTo(knftables.RouteType),
+		Hook:     knftables.PtrTo(knftables.OutputHook),
+		Priority: knftables.PtrTo(knftables.ManglePriority),
+		Comment:  knftables.PtrTo("route local replies to those connections by the main table"),
+	}
+
+	tx.Add(pre)
+	tx.Add(out)
+	if !enabled {
+		tx.Delete(pre)
+		tx.Delete(out)
+		return
+	}
+
+	mark := replyMarkHex()
+	tx.Flush(pre)
+	// oifname rather than oif: it doesn't need the interface to exist yet
+	wgLink := strconv.Quote(config.WGLinkName)
+	tx.Add(&knftables.Rule{
+		Chain: nftReplyMarkPreChain,
+		Rule: knftables.Concat("ct state new iifname !=", wgLink,
+			"fib saddr oifname", wgLink, "ct mark set ct mark or", mark),
+	})
+	// Replies forwarded by this node (e.g. from a NodePort's backend) are
+	// routed after prerouting, so the mark set here is enough
+	tx.Add(&knftables.Rule{
+		Chain: nftReplyMarkPreChain,
+		Rule:  replyDirectionMarkRule(mark),
+	})
+
+	tx.Flush(out)
+	tx.Add(&knftables.Rule{
+		Chain: nftReplyMarkOutChain,
+		Rule:  replyDirectionMarkRule(mark),
+	})
+}
+
+// replyDirectionMarkRule sets the reply mark on packets in the reply direction
+// of marked connections. The original direction is left alone: e.g. for a
+// NodePort whose backend is on another node, requests must still go through
+// the tunnel. All bits of the mark must be set, as for the iptables backend
+// and the policy routing rule.
+func replyDirectionMarkRule(mark string) string {
+	return knftables.Concat("ct direction reply ct mark and", mark, "==", mark, "meta mark set meta mark or", mark)
 }
 
 func (c *nftablesManager) buildNetpolRules(tx *knftables.Transaction) {

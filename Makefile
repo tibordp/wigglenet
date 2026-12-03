@@ -3,7 +3,12 @@
 
 .PHONY: image kind-default kind-no-podcidr kind-v4-only patch-ipv6-cidr deploy restart logs \
 	cyclonus-install cyclonus-prep cyclonus-quick cyclonus-ipblock-except cyclonus-end-port \
-	cyclonus-sctp cyclonus-named-port cyclonus-full
+	cyclonus-sctp cyclonus-named-port cyclonus-full e2e-symmetric-routing
+
+# Symmetric routing end-to-end test in its own kind cluster (see the script for
+# what it emulates). FIREWALL_BACKEND=iptables to test the iptables backend.
+e2e-symmetric-routing:
+	./testing/e2e-symmetric-routing.sh
 
 kind-default:
 	kind create cluster --config testing/cluster.yaml
