@@ -95,6 +95,11 @@ build_and_load_image() {
 deploy_wigglenet() {
     log_step "Deploying wigglenet"
 
+    # Pre-shared key, as recommended. Every node must use it, otherwise the
+    # connectivity tests between nodes fail.
+    kubectl --context="kind-${CLUSTER_NAME}" -n kube-system create secret generic wigglenet-psk \
+        --from-literal=psk="$(openssl rand -base64 32)"
+
     sed 's|ghcr.io/tibordp/wigglenet:.*|wigglenet|g' ./deploy/manifest.yaml \
         | sed 's/Always/Never/g' \
         | sed "s/value: \"nftables\"/value: \"${FIREWALL_BACKEND}\"/g" \
@@ -264,8 +269,19 @@ check_wigglenet_logs() {
         fi
     done
 
+    for pod in $pods; do
+        # Captured rather than piped: with pipefail, grep -q exiting early can
+        # fail the pipeline
+        local logs
+        logs=$(kubectl --context="$context" logs -n kube-system "$pod" 2>&1)
+        if ! grep -q "using WireGuard pre-shared key" <<<"$logs"; then
+            log_error "$pod is not using the WireGuard pre-shared key"
+            found_errors=true
+        fi
+    done
+
     if [ "$found_errors" = false ]; then
-        log_info "✓ No errors found in wigglenet logs"
+        log_info "✓ No errors found in wigglenet logs, all nodes use the pre-shared key"
     else
         return 1
     fi

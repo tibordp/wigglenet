@@ -3,6 +3,7 @@ package wireguard
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -59,6 +61,8 @@ type wireguardManager struct {
 	privateKey        wgtypes.Key
 	publicKey         wgtypes.Key
 	lastAppliedConfig *WireguardConfig
+	// presharedKey is used with every peer; the zero key means none
+	presharedKey wgtypes.Key
 }
 
 type WireguardConfig struct {
@@ -499,7 +503,7 @@ func (c *wireguardManager) reconcileAddresses(logger klog.Logger, addresses []ne
 	return nil
 }
 
-func peerNeedsUpdate(existingPeer *wgtypes.PeerConfig, peer *Peer) bool {
+func peerNeedsUpdate(existingPeer *wgtypes.PeerConfig, peer *Peer, presharedKey wgtypes.Key) bool {
 	// Compare AllowedIPs as a set, not positionally: the kernel may return them
 	// in a different order than we configured them, and the desired set is also
 	// assembled from independently-ordered sources. A positional comparison would
@@ -526,6 +530,10 @@ func peerNeedsUpdate(existingPeer *wgtypes.PeerConfig, peer *Peer) bool {
 		}
 	}
 
+	if existingPeer.PresharedKey == nil || *existingPeer.PresharedKey != presharedKey {
+		return true
+	}
+
 	if existingPeer.Endpoint == nil {
 		return true
 	}
@@ -538,14 +546,16 @@ func peerNeedsUpdate(existingPeer *wgtypes.PeerConfig, peer *Peer) bool {
 	return false
 }
 
-func createPeerChangeset(logger klog.Logger, existingPeers []wgtypes.Peer, desiredPeers []Peer) []wgtypes.PeerConfig {
+func createPeerChangeset(logger klog.Logger, existingPeers []wgtypes.Peer, desiredPeers []Peer, presharedKey wgtypes.Key) []wgtypes.PeerConfig {
 	changeset := make(map[wgtypes.Key]wgtypes.PeerConfig)
 	for _, peer := range existingPeers {
+		existingKey := peer.PresharedKey
 		changeset[peer.PublicKey] = wgtypes.PeerConfig{
 			PublicKey:         peer.PublicKey,
 			Remove:            true,
 			AllowedIPs:        peer.AllowedIPs,
 			Endpoint:          peer.Endpoint,
+			PresharedKey:      &existingKey,
 			ReplaceAllowedIPs: true,
 		}
 	}
@@ -554,7 +564,7 @@ func createPeerChangeset(logger klog.Logger, existingPeers []wgtypes.Peer, desir
 		var peerConfig wgtypes.PeerConfig
 		var ok bool
 		if peerConfig, ok = changeset[peer.PublicKey]; ok {
-			if !peerNeedsUpdate(&peerConfig, &peer) {
+			if !peerNeedsUpdate(&peerConfig, &peer, presharedKey) {
 				delete(changeset, peer.PublicKey)
 				continue
 			}
@@ -565,6 +575,8 @@ func createPeerChangeset(logger klog.Logger, existingPeers []wgtypes.Peer, desir
 		}
 
 		peerConfig.PublicKey = peer.PublicKey
+		// Always set, so that a zero key removes one the peer had
+		peerConfig.PresharedKey = &presharedKey
 		peerConfig.Endpoint = &net.UDPAddr{IP: peer.Endpoint.AsSlice(), Port: config.WGPort}
 		peerConfig.AllowedIPs = util.PrefixesToIPNets(peer.PodCIDRs)
 		peerConfig.AllowedIPs = append(peerConfig.AllowedIPs, util.PrefixesToIPNets(peer.NodeCIDRs)...)
@@ -593,7 +605,7 @@ func (c *wireguardManager) reconcileWireguardPeers(logger klog.Logger, peers []P
 		return err
 	}
 
-	peerConfigs := createPeerChangeset(logger, device.Peers, peers)
+	peerConfigs := createPeerChangeset(logger, device.Peers, peers, c.presharedKey)
 
 	if len(peerConfigs) > 0 {
 		if err := c.wgctrl.ConfigureDevice(device.Name, wgtypes.Config{
@@ -723,8 +735,34 @@ func ensurePrivateKey(ctx context.Context) (*wgtypes.Key, error) {
 	return &privateKey, nil
 }
 
+// loadPresharedKey reads the cluster-wide pre-shared key. If the file is
+// missing, it returns the zero key, which means no pre-shared key.
+func loadPresharedKey(ctx context.Context) (wgtypes.Key, error) {
+	logger := klog.FromContext(ctx)
+
+	content, err := os.ReadFile(config.PSKFilename)
+	if errors.Is(err, os.ErrNotExist) {
+		logger.Info("no WireGuard pre-shared key found", "path", config.PSKFilename)
+		return wgtypes.Key{}, nil
+	} else if err != nil {
+		return wgtypes.Key{}, err
+	}
+
+	key, err := wgtypes.ParseKey(strings.TrimSpace(string(content)))
+	if err != nil {
+		return wgtypes.Key{}, fmt.Errorf("invalid WireGuard pre-shared key in %s: %w", config.PSKFilename, err)
+	}
+	logger.Info("using WireGuard pre-shared key", "path", config.PSKFilename)
+	return key, nil
+}
+
 func NewManager(ctx context.Context) (Manager, error) {
 	privateKey, err := ensurePrivateKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	presharedKey, err := loadPresharedKey(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -740,10 +778,11 @@ func NewManager(ctx context.Context) (Manager, error) {
 	}
 
 	controller := wireguardManager{
-		wgctrl:     *client,
-		privateKey: *privateKey,
-		link:       link,
-		publicKey:  privateKey.PublicKey(),
+		wgctrl:       *client,
+		privateKey:   *privateKey,
+		link:         link,
+		publicKey:    privateKey.PublicKey(),
+		presharedKey: presharedKey,
 	}
 
 	return &controller, nil

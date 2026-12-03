@@ -38,6 +38,11 @@ var (
 	WGPort             int    = GetEnvOrDefaultInt("WIGGLENET_WG_PORT", 24601)
 	PrivateKeyFilename string = GetEnvOrDefault("WIGGLENET_PRIVKEY_PATH", "/etc/wigglenet/private.key")
 
+	// Cluster-wide WireGuard pre-shared key (base64, as from `wg genpsk`),
+	// normally a mounted Secret. Read once at startup; if the file is missing,
+	// no pre-shared key is used.
+	PSKFilename string = GetEnvOrDefault("WIGGLENET_PSK_PATH", "/etc/wigglenet-psk/psk")
+
 	// Which IP family to use for the tunnel (relevant for dual-stack clusters)
 	WireguardIPFamily IPFamily = IPFamily(GetEnvOrDefault("WG_IP_FAMILY", "dualstack"))
 

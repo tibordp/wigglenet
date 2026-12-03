@@ -3,11 +3,14 @@ package wireguard
 import (
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tibordp/wigglenet/internal/config"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -56,7 +59,7 @@ func TestCreateChangesetNoChange(t *testing.T) {
 
 	logger, ctx := ktesting.NewTestContext(t)
 	_ = ctx
-	actual := createPeerChangeset(logger, existingPeers, desiredPeers)
+	actual := createPeerChangeset(logger, existingPeers, desiredPeers, wgtypes.Key{})
 
 	assert.Len(t, actual, 0)
 }
@@ -93,7 +96,7 @@ func TestCreateChangesetNoChangeReorderedAllowedIPs(t *testing.T) {
 	}
 
 	logger, _ := ktesting.NewTestContext(t)
-	actual := createPeerChangeset(logger, existingPeers, desiredPeers)
+	actual := createPeerChangeset(logger, existingPeers, desiredPeers, wgtypes.Key{})
 	assert.Len(t, actual, 0, "reordered but identical AllowedIPs should not trigger an update")
 }
 
@@ -142,14 +145,14 @@ func TestCreateChangesetAdd(t *testing.T) {
 				parseCIDR("192.168.1.0/24"),
 				parseCIDR("2001:db8:0:2::/64"),
 			},
-			PresharedKey:                nil,
+			PresharedKey:                &wgtypes.Key{}, // always set: zero removes a key
 			PersistentKeepaliveInterval: nil,
 		},
 	}
 
 	logger, ctx := ktesting.NewTestContext(t)
 	_ = ctx
-	actual := createPeerChangeset(logger, existingPeers, desiredPeers)
+	actual := createPeerChangeset(logger, existingPeers, desiredPeers, wgtypes.Key{})
 
 	assert.Equal(t, expected, actual)
 }
@@ -179,14 +182,14 @@ func TestCreateChangesetRemove(t *testing.T) {
 				parseCIDR("192.168.0.0/24"),
 				parseCIDR("2001:db8:0:1::/64"),
 			},
-			PresharedKey:                nil,
+			PresharedKey:                &wgtypes.Key{}, // always set: zero removes a key
 			PersistentKeepaliveInterval: nil,
 		},
 	}
 
 	logger, ctx := ktesting.NewTestContext(t)
 	_ = ctx
-	actual := createPeerChangeset(logger, existingPeers, desiredPeers)
+	actual := createPeerChangeset(logger, existingPeers, desiredPeers, wgtypes.Key{})
 
 	assert.Equal(t, expected, actual)
 }
@@ -229,16 +232,78 @@ func TestCreateChangesetUpdate(t *testing.T) {
 				parseCIDR("2001:db8:0:1::/64"),
 				parseCIDR("2001:db8:1::1/128"),
 			},
-			PresharedKey:                nil,
+			PresharedKey:                &wgtypes.Key{}, // always set: zero removes a key
 			PersistentKeepaliveInterval: nil,
 		},
 	}
 
 	logger, ctx := ktesting.NewTestContext(t)
 	_ = ctx
-	actual := createPeerChangeset(logger, existingPeers, desiredPeers)
+	actual := createPeerChangeset(logger, existingPeers, desiredPeers, wgtypes.Key{})
 
 	assert.Equal(t, expected, actual)
+}
+
+func TestCreateChangesetPresharedKey(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	publicKey := parseKey("2H+7wEq3SZOfPjNuoWatIUZnHIeR6SEiv5BiJmSJqEg=")
+	psk := wgtypes.Key{1, 2, 3}
+	existing := func(presharedKey wgtypes.Key) []wgtypes.Peer {
+		return []wgtypes.Peer{{
+			PublicKey:    publicKey,
+			PresharedKey: presharedKey,
+			Endpoint:     &net.UDPAddr{IP: net.ParseIP("192.168.0.1"), Port: 24601},
+			AllowedIPs:   []net.IPNet{parseCIDR("192.168.0.0/24")},
+		}}
+	}
+	desired := []Peer{{
+		Endpoint:  netip.MustParseAddr("192.168.0.1"),
+		PodCIDRs:  []netip.Prefix{parsePrefix("192.168.0.0/24")},
+		PublicKey: publicKey,
+	}}
+
+	for _, tc := range []struct {
+		name          string
+		before, after wgtypes.Key
+	}{
+		{"added", wgtypes.Key{}, psk},
+		{"changed", wgtypes.Key{9}, psk},
+		{"removed", psk, wgtypes.Key{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := createPeerChangeset(logger, existing(tc.before), desired, tc.after)
+			if assert.Len(t, actual, 1) {
+				assert.True(t, actual[0].UpdateOnly)
+				assert.Equal(t, &tc.after, actual[0].PresharedKey)
+			}
+		})
+	}
+
+	// Unchanged: nothing to do
+	assert.Empty(t, createPeerChangeset(logger, existing(psk), desired, psk))
+}
+
+func TestLoadPresharedKey(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	orig := config.PSKFilename
+	defer func() { config.PSKFilename = orig }()
+	config.PSKFilename = filepath.Join(t.TempDir(), "psk")
+
+	// Missing: none
+	key, err := loadPresharedKey(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, wgtypes.Key{}, key)
+
+	// As from `wg genpsk`, with a trailing newline
+	require.NoError(t, os.WriteFile(config.PSKFilename, []byte("GT/wOHVsJL7I3AkH3hMkt7ejr4NlFm8SlYRtRZ7EUso=\n"), 0600))
+	key, err = loadPresharedKey(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "GT/wOHVsJL7I3AkH3hMkt7ejr4NlFm8SlYRtRZ7EUso=", key.String())
+
+	// Invalid: an error, rather than silently running without it
+	require.NoError(t, os.WriteFile(config.PSKFilename, []byte("garbage"), 0600))
+	_, err = loadPresharedKey(ctx)
+	assert.Error(t, err)
 }
 
 func TestDesiredRoutes(t *testing.T) {

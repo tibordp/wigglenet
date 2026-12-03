@@ -124,6 +124,32 @@ volumes:
 - If the expression yields no prefix for an address family that is configured to use `expression`, startup fails for that node, the same as the other sources.
 - When only one family uses `expression`, prefixes of the other family in the result are ignored — that family is taken from its own configured source.
 
+## WireGuard pre-shared key
+
+**Strongly recommended.** Wigglenet can mix a pre-shared key (PSK) into every WireGuard handshake, on top of Curve25519. Traffic between nodes then stays confidential even if Curve25519 is broken, classically or by a quantum computer, including traffic recorded today and decrypted later, as long as the key itself stays secret.
+
+Create it once per cluster, ideally before installing Wigglenet:
+
+```shell
+kubectl -n kube-system create secret generic wigglenet-psk --from-literal=psk="$(wg genpsk)"
+```
+
+`openssl rand -base64 32` produces the same format if the WireGuard tools aren't installed.
+
+The bundled manifests mount the `wigglenet-psk` Secret at `/etc/wigglenet-psk`, and Wigglenet reads the key from `WIGGLENET_PSK_PATH` (default `/etc/wigglenet-psk/psk`) once, at startup. If the file exists, it is used with every peer; if it doesn't, no pre-shared key is used. An invalid key fails startup.
+
+Nodes only talk to each other if they use the same key (or both none), so adding, changing or removing the key interrupts traffic between nodes that have restarted and nodes that haven't yet. After changing the Secret, restart Wigglenet on all nodes:
+
+```shell
+kubectl -n kube-system rollout restart daemonset/wigglenet
+```
+
+Notes:
+
+- The key is shared by all nodes: anyone who can read the Secret, or is root on any node, has it. It protects against Curve25519 being broken, not against a compromised node.
+- The key reaches each node from etcd through the API server and kubelet, so it is only as safe as those. Kubernetes components built with Go 1.24 or later use the hybrid post-quantum key exchange X25519MLKEM768 for TLS 1.3 by default when both sides support it; also consider [encrypting Secrets at rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/).
+- It only applies when the Wireguard tunnel is used: not in firewall-only mode, nor with native routing for both families.
+
 ## Firewall backend
 
 Wigglenet supports two firewall backends, controlled by the `FIREWALL_BACKEND` environment variable:

@@ -149,6 +149,13 @@ spec:
         volumeMounts:
         - name: cfg
           mountPath: /etc/wigglenet
+        # WireGuard pre-shared key, strongly recommended. Create it with:
+        #   kubectl -n kube-system create secret generic wigglenet-psk \
+        #     --from-literal=psk="$(wg genpsk)"
+        # Read at startup: restart wigglenet after creating or changing it.
+        - name: psk
+          mountPath: /etc/wigglenet-psk
+          readOnly: true
         - name: cni-cfg
           mountPath: /etc/cni/net.d
         # Only needed for iptables backend
@@ -177,6 +184,12 @@ spec:
       - name: cfg
         hostPath:
           path: /etc/wigglenet
+      - name: psk
+        secret:
+          secretName: wigglenet-psk
+          # Optional: without it, no pre-shared key is used
+          optional: true
+          defaultMode: 0400
       - name: cni-cfg
         hostPath:
           path: /etc/cni/net.d

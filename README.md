@@ -20,6 +20,12 @@ Wigglenet explicitely supports and encourages allocation of public IPv6 addresse
 
 ## Installation
 
+First, create a WireGuard pre-shared key for the cluster. It is optional, but strongly recommended: it keeps traffic between nodes confidential even if Curve25519 is broken (see [WireGuard pre-shared key](./docs/configuration.md#wireguard-pre-shared-key)).
+
+```shell
+kubectl -n kube-system create secret generic wigglenet-psk --from-literal=psk="$(wg genpsk)"
+```
+
 To install Wigglenet on a dual-stack cluster with the default settings:
 
 ```shell
